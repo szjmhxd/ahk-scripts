@@ -1,4 +1,4 @@
-#Requires AutoHotkey v2.0
+﻿#Requires AutoHotkey v2.0
 #SingleInstance Force
 
 ; ==================================================================
@@ -29,6 +29,7 @@ class Cfg {
     static Mode       := "append" ; "append"=在 = 后面补答案（默认）；"replace"=用答案替换算式
     static IdleReset  := 6000     ; 毫秒；停手这么久就丢弃缓冲
     static CommitDelay := 45      ; 毫秒；按 = 之后等它落进输入框再补答案
+    static ReadCaret  := true     ; 按 = 时读光标前的真实文本，而不是靠字符流拼
 }
 ; ------------------------------------------
 
@@ -44,6 +45,7 @@ class App {
     static last := ""     ; 最近一次算出的结果
     static seed := ""     ; 上一次的结果，供连续计算当起点（110+2=112，再敲 +99= 就是 211）
     static hook := 0
+    static dirty := false   ; 字符流不可信时置位，别拿它算提示
     static idleFn := 0
 
     static Start() {
@@ -94,8 +96,10 @@ class App {
             ; 连续计算：前面紧接一个运算符，就拿上一次的结果当起点
             if (this.buf = "" && this.seed != "" && m ~= "^[+\-*/^%]$")
                 this.buf := this.seed
-            if (this.buf = "" && !RegExMatch(m, "[0-9a-zA-Z.(+\-]"))
+            if (this.buf = "" && !RegExMatch(m, "[0-9a-zA-Z.(+\-]")) {
+                this.dirty := true                ; 以运算符开头，字符流拼不出可信算式
                 continue                          ; 算式开头必须是数字/字母/括号/正负号
+            }
             this.buf .= m
         }
         this.ResetIdle()
@@ -120,7 +124,7 @@ class App {
 
     ; ---------------- 提示 ----------------
     static Refresh() {
-        if (Trim(this.buf) = "") {
+        if (this.dirty || Trim(this.buf) = "") {
             ToolTip()
             return
         }
@@ -165,29 +169,108 @@ class App {
     static QueueCommit() {
         res   := this.last
         typed := this.typed
-        buf   := Trim(this.buf)
         hwnd  := WinExist("A")
         this.buf := ""
         this.typed := ""
         this.last := ""
         ToolTip()
-        if (res = "" || buf = "")                 ; 算不出来就什么都不做，= 原样留着
-            return
-        this.seed := res                          ; 留着当连续计算的起点
+        if (res != "")
+            this.seed := res                      ; 留着当连续计算的起点
         SetTimer(() => App.DoCommit(res, typed, hwnd), -Cfg.CommitDelay)
     }
 
     static DoCommit(res, typed, hwnd) {
         if (WinExist("A") != hwnd)                ; 已经切窗口了，别乱打字
             return
+
+        ; 先读输入框里光标左边的真实文本。字符流只按输入先后拼算式，
+        ; 用户一旦用方向键回填（先打 () 再进去填内容、再移出来补尾巴），
+        ; 字符流就和实际内容对不上了，必须直接读。
+        if (Cfg.ReadCaret) {
+            line := this.ReadLineBeforeCaret()
+            if (line != "") {
+                if (SubStr(line, -1) = "=" || SubStr(line, -1) = "＝")
+                    line := SubStr(line, 1, -1)   ; 去掉刚敲下的等号
+                r := this.TryEvalTail(line)
+                if (r != "") {
+                    if (Cfg.Mode = "replace")
+                        Send("{Backspace " . (StrLen(line) + 1) . "}")
+                    SendText(r)
+                    return
+                }
+            }
+        }
+
+        ; 兜底：读不到就退回字符流
+        if (res = "")
+            return
         if (Cfg.Mode = "append") {
-            ; = 已经在输入框里了，直接在它后面补答案
             SendText(res)
         } else {
-            ; 替换模式：回删 typed 长度（含空格和刚敲下的 =），再写答案
             Send("{Backspace " . StrLen(typed) . "}")
             SendText(res)
         }
+    }
+
+    ; 读光标左边到行首的文本。
+    ; 先走控件原生路线（EM_GETSEL + 全文），不碰剪贴板就不会惊动别的监听脚本；
+    ; 读不到再退回「Shift+Home 选中 → 复制」。
+    static ReadLineBeforeCaret() {
+        try {
+            cls := ControlGetFocus("A")
+            if (cls != "") {
+                h := ControlGetHwnd(cls, "A")
+                txt := ControlGetText(cls, "A")
+                if (h && txt != "") {
+                    buf := Buffer(8, 0)
+                    SendMessage(0x00B0, buf.Ptr, 0, h)      ; EM_GETSEL
+                    start := NumGet(buf, 0, "uint")
+                    if (start > 0 && start <= StrLen(txt)) {
+                        line := SubStr(txt, 1, start)
+                        if (SubStr(line, -1) = "`n")
+                            line := SubStr(line, 1, -1)
+                        if (SubStr(line, -1) = "`r")
+                            line := SubStr(line, 1, -1)
+                        return line
+                    }
+                }
+            }
+        }
+
+        saved := ClipboardAll()
+        A_Clipboard := ""
+        Send("+{Home}")
+        Sleep(60)
+        Send("^c")
+        ok := ClipWait(0.4)
+        txt := ok ? A_Clipboard : ""
+        A_Clipboard := saved
+        Send("{Right}")                           ; 取消选中，光标回到原位置
+        if (!ok)
+            Send("{Left}")                        ; 选择没生效时 Right 会多走一格
+        return txt
+    }
+
+    ; 整体算不出来时从后往前找能算的尾段
+    static TryEvalTail(text) {
+        full := Trim(text)
+        if (full = "")
+            return ""
+        r := this.TryEval(full)
+        if (r != "")
+            return r
+        n := StrLen(full)
+        i := 1
+        while (i <= n) {
+            cand := Trim(SubStr(full, i))
+            if (cand != "" && cand ~= "^[0-9.(a-zA-Z+\-]") {
+                r := this.TryEval(cand)
+                if (r != "")
+                    return r
+            }
+            i++
+        }
+        return ""
     }
 
     static ResetBuf() {
@@ -195,6 +278,7 @@ class App {
         this.typed := ""
         this.last := ""
         this.seed := ""
+        this.dirty := false
         ToolTip()
     }
 
