@@ -28,6 +28,7 @@ class Cfg {
     static ShowTip    := true     ; 输入时是否浮动显示结果
     static Mode       := "append" ; "append"=在 = 后面补答案（默认）；"replace"=用答案替换算式
     static IdleReset  := 6000     ; 毫秒；停手这么久就丢弃缓冲
+    static CommitDelay := 45      ; 毫秒；按 = 之后等它落进输入框再补答案
 }
 ; ------------------------------------------
 
@@ -84,7 +85,10 @@ class App {
                 return
             }
             if (m = Cfg.CommitKey) {
-                this.Commit()
+                ; OnChar 是在字符真正落进输入框之前触发的，
+                ; 这里立刻 SendText 会把答案插到 = 前面（1+1= 变成 1+12=）。
+                ; 所以只记快照，等 = 落进去之后再补答案。
+                this.QueueCommit()
                 return
             }
             ; 连续计算：前面紧接一个运算符，就拿上一次的结果当起点
@@ -158,23 +162,32 @@ class App {
     }
 
     ; ---------------- 替换 ----------------
-    static Commit() {
-        res := this.last
-        if (res = "" || Trim(this.buf) = "") {
-            this.ResetBuf()                       ; 算不出来就什么都不做，= 原样留着
+    static QueueCommit() {
+        res   := this.last
+        typed := this.typed
+        buf   := Trim(this.buf)
+        hwnd  := WinExist("A")
+        this.buf := ""
+        this.typed := ""
+        this.last := ""
+        ToolTip()
+        if (res = "" || buf = "")                 ; 算不出来就什么都不做，= 原样留着
             return
-        }
+        this.seed := res                          ; 留着当连续计算的起点
+        SetTimer(() => App.DoCommit(res, typed, hwnd), -Cfg.CommitDelay)
+    }
+
+    static DoCommit(res, typed, hwnd) {
+        if (WinExist("A") != hwnd)                ; 已经切窗口了，别乱打字
+            return
         if (Cfg.Mode = "append") {
-            ; = 已经打进输入框了，直接在它后面补答案，不碰你写的算式
+            ; = 已经在输入框里了，直接在它后面补答案
             SendText(res)
         } else {
-            ; 替换模式：回删 this.typed 长度（含空格和刚敲下的 =），再写答案
-            Send("{Backspace " . StrLen(this.typed) . "}")
-            SendText(res)                         ; 必须 SendText，否则 + - ^ ! { 会被当修饰键
+            ; 替换模式：回删 typed 长度（含空格和刚敲下的 =），再写答案
+            Send("{Backspace " . StrLen(typed) . "}")
+            SendText(res)
         }
-        ToolTip()
-        this.ResetBuf()
-        this.seed := res          ; 留着当连续计算的起点
     }
 
     static ResetBuf() {
