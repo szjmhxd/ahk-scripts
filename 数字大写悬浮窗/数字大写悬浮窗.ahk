@@ -9,7 +9,10 @@
 ;  场景：报销 / 合同 / 发票核对时, 快速确认金额大写是否正确
 ;  依赖：AutoHotkey v2.0 以上 (v1 不适用)
 ;
-;  用法：双击运行 -> 复制任意阿拉伯数字 -> 浮窗显示
+;  用法：双击运行 -> 复制纯数字 -> 浮窗显示
+;        只认「整段都是数字」: 除数字外仅允许 空白 / 中英文逗号句点顿号 /
+;        各类中英文括号 ()（）[]【】{}「」《》 / 货币符号 ¥￥$ / 结尾的 元圆块整%
+;        夹了任何字母、汉字、斜杠、竖线等 -> 不弹窗(避免给序列号、命令、路径瞎认数)
 ;        Ctrl+Alt+N  手动转换当前剪贴板内容
 ;        Ctrl+Alt+M  暂停 / 恢复自动监听
 ;        鼠标左键点浮窗任意位置  关闭（点下去不会穿透到下面的窗口）
@@ -250,32 +253,68 @@ ToHalf(raw) {
     return t
 }
 
-; 清洗剪贴板文本: 去千分位 / 空格 / 单位后缀
+; 清洗剪贴板文本。
+; 硬性规则: 全文只允许「数字 / 空白 / 中英文逗号句点顿号 / 各类中英文括号 / 货币符号」,
+; 正负号只允许出现在开头, 货币单位(元圆块整%)只允许出现在结尾。
+; 出现任何其它字符(字母、汉字、斜杠、竖线、井号、下划线、星号...)一律返回 "", 不弹窗。
+;   "zcat /var/rdma/log/journal.log-20241124.gz 2>/dev/null | head -20" -> ""
+;   "SN:1234-5678" / "2026-11-25" / "订单号 A1234" -> ""
+;   "（1,234.56 元）" -> "1234.56"
 Normalize(raw) {
-    t := ToHalf(raw)
-    t := StrReplace(t, ",", "")
-    t := StrReplace(t, " ", "")
-    t := Trim(t, "`t`r`n")
-    t := RegExReplace(t, "(元|圆|块|整|%)+$", "")
-    t := Trim(t, " `t`r`n")
+    static PUNCT := " .,，、。．()（）[]【】{}｛｝「」『』《》〈〉<>〔〕¥￥$"
+    static WS := " `t`r`n"
+    t := Trim(ToHalf(raw), WS)
+    ; 反复剥掉外层括号与结尾货币单位: "（1,234.56 元）" -> "1,234.56"
+    loop 3 {
+        prev := t
+        t := Trim(StripWrap(t), WS)
+        t := Trim(RegExReplace(t, "(元|圆|块|整|%|％)+$", ""), WS)
+        if (t = prev)
+            break
+    }
+    if (t = "")
+        return ""
+    n := StrLen(t)
+    loop n {
+        i := A_Index
+        ch := SubStr(t, i, 1)
+        if InStr("0123456789", ch)
+            continue
+        if InStr(PUNCT, ch)
+            continue
+        if ((ch = "-" || ch = "+") && i = 1)
+            continue
+        return ""
+    }
+    ; 去掉分隔符与货币符号, 剩下必须是单个数字
+    t := RegExReplace(t, "[\s,，、¥￥$]", "")
+    t := StripWrap(t)
+    t := RegExReplace(t, "。+$", "")
     if !RegExMatch(t, "^[+-]?\d+(\.\d+)?$")
         return ""
     return t
 }
 
-; 复制的不是纯数字(带了标签/多列)时, 只在全文恰好含一个数字时采用它
-ExtractNumber(raw) {
-    t := ToHalf(raw)
-    nums := []
-    pos := 1
-    while RegExMatch(t, "\d[\d,\.]*\d|\d", &m, pos) {
-        tok := RegExReplace(m[0], "[,\.]+$", "")
-        nums.Push(StrReplace(tok, ",", ""))
-        pos := m.Pos + m.Len
+; 去掉包裹在最外层的成对括号, 支持嵌套
+StripWrap(t) {
+    static PAIRS := [["(", ")"], ["（", "）"], ["[", "]"], ["【", "】"], ["{", "}"]
+        , ["｛", "｝"], ["「", "」"], ["『", "』"], ["《", "》"], ["〈", "〉"], ["<", ">"], ["〔", "〕"]]
+    loop {
+        changed := false
+        len := StrLen(t)
+        if (len < 2)
+            break
+        for p in PAIRS {
+            if (SubStr(t, 1, 1) = p[1] && SubStr(t, len, 1) = p[2]) {
+                t := SubStr(t, 2, len - 2)
+                changed := true
+                break
+            }
+        }
+        if !changed
+            break
     }
-    if (nums.Length = 1 && nums[1] != "" && RegExMatch(nums[1], "^\d+(\.\d+)?$"))
-        return nums[1]
-    return ""
+    return t
 }
 
 ; ==========================================================
@@ -493,12 +532,8 @@ ClipChanged(dataType) {
 HandleText(raw) {
     t := Normalize(raw)
     if (t = "") {
-        ; 不是纯数字: 只在整段里恰好有一个数字时兜底
-        t := ExtractNumber(raw)
-        if (t = "") {
-            Dbg("HandleText 跳过 raw=[" . raw . "]")
-            return false
-        }
+        Dbg("HandleText 跳过(非纯数字) raw=[" . raw . "]")
+        return false
     }
     Dbg("HandleText raw=[" . raw . "] use=[" . t . "]")
     ; 百分数不是金额, 不显示人民币行
@@ -645,7 +680,7 @@ OnMessage(0x0202, OnLButtonUp)   ; WM_LBUTTONUP: 点在浮窗任意位置就关�
 ~Esc::HidePopup()
 #HotIf
 
-TrayTip("复制阿拉伯数字即可显示万进分组与中文金额大写`nCtrl+Alt+N 手动转换 / Ctrl+Alt+M 暂停", "数字大写")
+TrayTip("复制纯数字即可显示万进分组与中文金额大写`n夹了字母/汉字的文本不会弹窗`nCtrl+Alt+N 手动转换 / Ctrl+Alt+M 暂停", "数字大写")
 
 ; ---------- 自测模式: AutoHotkey64.exe 本文件 --test [gui|mon] ----------
 if (A_Args.Length && A_Args[1] = "--test") {
@@ -763,19 +798,31 @@ RunTests() {
         log .= "`n" . (ok ? "PASS " : "FAIL ") . c[1] . " => " . got . (ok ? "" : "   期望 " . c[2])
     }
 
-    log .= "`n`n---- 非数字 / 兜底 ----"
+    log .= "`n`n---- 全文白名单校验(非纯数字一律不弹) ----"
     extra := [
-        ["金额：1,234.56 元", "1234.56", "壹仟贰佰叁拾肆元伍角陆分"],
-        ["订单号 A1234", "1234", "壹仟贰佰叁拾肆元整"],
+        ["（1,234.56 元）", "1234.56", "壹仟贰佰叁拾肆元伍角陆分"],
+        ["【1,234.56】", "1234.56", "壹仟贰佰叁拾肆元伍角陆分"],
+        ["(1234)", "1234", "壹仟贰佰叁拾肆元整"],
+        ["￥1,234.56元", "1234.56", "壹仟贰佰叁拾肆元伍角陆分"],
+        ["007", "007", ""],
+        ["金额：1,234.56 元", "", ""],
+        ["订单号 A1234", "", ""],
         ["1400535309`n+86 158****1915", "", ""],
         ["2026-11-25", "", ""],
-        ["007", "007", ""]
+        ["1234-5678", "", ""],
+        ["SN:1234-5678", "", ""],
+        ["共 1234", "", ""],
+        ["zcat /var/rdma/log/journal.log-20241124.gz 2>/dev/null | head -20", "", ""],
+        ["git log --oneline -20", "", ""],
+        ["C:\Users\szjm\Desktop\report2024.xlsx", "", ""],
+        ["abc123", "", ""],
+        ["1234.56.78", "", ""],
+        ["12(a)34", "", ""]
     ]
     for c in extra {
         v := Normalize(c[1])
-        if (v = "")
-            v := ExtractNumber(c[1])
-        r := (v = "") ? {text: "", sub: ""} : FormatNumber(v)
+        am := !RegExMatch(c[1], "[%％]")
+        r := (v = "") ? {text: "", sub: ""} : FormatNumber(v, am)
         ok := (r.text = c[2] && r.sub = c[3])
         if !ok
             fail += 1
